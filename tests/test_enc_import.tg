@@ -1,0 +1,17 @@
+﻿from minidb import encode_field, decode_field, field_is_null, build_row, split_row, set_last_error, get_last_error
+
+e: str = encode_field("hello, world!", 0)
+print(e)
+print(decode_field(e))
+print(str(field_is_null(encode_field("", 1))))
+tmp_fields: list[str] = [encode_field("a,b", 0), "~", encode_field("3", 0)]
+r: str = build_row(tmp_fields)
+print(r)
+fs: list[str] = split_row(r)
+print(str(len(fs)))
+print(decode_field(fs[0]))
+print(str(field_is_null(fs[1])))
+print(decode_field(fs[2]))
+
+set_last_error("oops")
+print(get_last_error())

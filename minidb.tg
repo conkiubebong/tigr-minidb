@@ -1,0 +1,1714 @@
+# tigr-minidb: a pure-Tigr, scoped relational storage engine.
+#
+# Built for the zero-Rust porting initiative to replace `database.*` (today
+# backed by `rusqlite`, see tigr_sema/src/call.rs::call_database) as the
+# storage layer for `daomai-router-minios`'s `internal/store` package.
+#
+# SCOPE (deliberately narrow - see the task brief / KNOWN_COMPILER_GAPS.md):
+#   CREATE TABLE (cols + PRIMARY KEY/NOT NULL/UNIQUE/REFERENCES/CHECK/DEFAULT,
+#     table-level UNIQUE/FOREIGN KEY/PRIMARY KEY, IF NOT EXISTS)
+#   INSERT INTO ... VALUES ... [ON CONFLICT(col) DO UPDATE SET .../DO NOTHING]
+#   SELECT cols|* FROM t [JOIN t2 ON eq-cond] [WHERE bool-expr] [ORDER BY ...] [LIMIT n]
+#     special-cased SELECT COUNT(*) FROM t [WHERE ...]
+#   UPDATE t SET col=expr, ... [WHERE bool-expr]   (expr: literal / excluded.col /
+#     one-level `operand (+-*/) operand` arithmetic - added beyond the literal
+#     task scope because a REAL statement in store.go needs it, see README)
+#   DELETE FROM t [WHERE bool-expr]
+#   BEGIN/COMMIT/ROLLBACK/PRAGMA <anything> - accepted, no-op (see README for
+#     the real limitation this implies: no atomicity/rollback yet)
+#
+# NOT supported (documented, not silently wrong): subqueries anywhere,
+# GROUP BY (except implicitly via the COUNT(*) special case), aggregate
+# functions other than COUNT(*), LIKE/GLOB, IN (...), string functions
+# (TRIM/LOWER/COALESCE/...) in WHERE, multi-row VALUES, composite-key
+# conflict targets, parameter binding (`?` - callers must literal-substitute
+# before calling `execute`/`query`, same as the existing `database.*`
+# builtin's own documented limitation, gap #22).
+#
+# STORAGE MODEL: everything lives in ONE global `DB` singleton instance as
+# flat parallel lists (a tiny "columnar"/entity-component layout), never as
+# `list[ClassInstance]` - deliberately, to dodge KNOWN_COMPILER_GAPS.md gap
+# #15 (list-of-owned-class-instance ownership-checker rejections) and gap
+# #20 (can't pass an object's own list field as a bare argument) entirely,
+# by never having nested owned aggregates in the first place. Tables and
+# columns and rows are each one more "row" in their own flat list, tagged
+# with an integer id of the thing they belong to. This is simpler than a
+# B-tree (legitimate v1 choice per the task brief) and is an in-memory,
+# explicit-save design: `fs` has no read primitive yet (gap #14), so a
+# previously-saved file cannot actually be loaded back today - `db_save`
+# below writes a reload-ready dump for when gap #14 is fixed, but there is
+# no working `db_load` yet. This is NOT designed for huge datasets - it's a
+# small embedded router config store (tens to low thousands of rows across
+# ~18 tables), and DELETE/UPDATE never compact/reclaim rows (tombstone
+# only) - see README "Known limitations".
+#
+# Hex-encoding workaround (gap #9 precedent): every stored field is either
+# the sentinel "~" (SQL NULL) or a hex encoding of its string form, so a
+# flat `","`-joined row string can never collide with user data containing
+# a literal comma, newline, or "|" - a direct fix for the exact fragility
+# KNOWN_COMPILER_GAPS.md gap #23 calls out in the EXISTING `database.query`
+# builtin. Codepoints are assumed to fit one byte (0-255); wide Unicode in
+# a value would encode wrong - acceptable for this ASCII-ish router config
+# data, documented as a real limitation.
+
+# CONSOLIDATION (2026-12-02 cross-repo duplication audit): hexval and
+# byte_to_hex here were byte-for-byte identical to independent copies in
+# tigr-deflate (hexval/byte_to_hex, there using string slicing like this
+# file rather than bracket indexing). hex_encode/hex_decode LOOK like
+# tigr-binformat's str_to_hex/hex_to_str but are NOT the same algorithm -
+# this file's version assumes one byte per codepoint (truncating, wrong
+# for any codepoint above 0xFF), which this file's own original header
+# comment already documented as a known, accepted limitation for this
+# ASCII-ish router config data. Rather than keep that shortcut as "the"
+# shared str<->hex codec, this now imports the canonical, genuinely
+# UTF-8-correct version from `tigr-bytesutil/strbytes.tg` (resolved through
+# TIGR_PATH; the same-directory copies were deleted 2026-12-02) - which is behavior-IDENTICAL
+# to the old naive version for every value this store actually handles
+# (ASCII/Latin-ish router config strings), so this is a strict
+# correctness upgrade with no observed behavior change (re-verified
+# against this repo's own `.scratch/test_enc.tg` scenario below).
+#
+# The old local `hexval` wrapper is gone: its only remaining caller was
+# `parse_int`'s per-digit conversion, which now uses the builtin `int(c)`.
+
+from hexcodec import byte_to_hex
+from strbytes import str_to_hex as hex_encode, hex_to_str as hex_decode
+
+# LENIENT str -> int: never stops the program on malformed text - a
+# non-digit character counts as digit 0 and "" parses as 0. This is kept
+# (rather than replaced by the builtin `int(text)`, which stops the program
+# with a ValueError on malformed text) because its callers feed it
+# unvalidated SQL text: a stored column value (`next_autoincrement`,
+# `resolve_set_rhs_raw`), a SET-expression literal that may be a quoted
+# string, and the token after LIMIT. Only `compare_values`, whose inputs are
+# pre-validated by `is_digit_str`, uses the builtin directly.
+def parse_int(s: str) -> int:
+    neg: int = 0
+    i: int = 0
+    if len(s) > 0 and s[0:1] == "-":
+        neg = 1
+        i = 1
+    val: int = 0
+    while i < len(s):
+        c: str = s[i:i + 1]
+        d: int = 0
+        if c in "0123456789":
+            d = int(c)
+        val = val * 10 + d
+        i = i + 1
+    if neg == 1:
+        return 0 - val
+    return val
+
+def is_digit_str(s: str) -> int:
+    if len(s) == 0:
+        return 0
+    i: int = 0
+    while i < len(s):
+        c: str = s[i:i + 1]
+        if i == 0 and c == "-":
+            i = i + 1
+            continue
+        if not (c in "0123456789"):
+            return 0
+        i = i + 1
+    if len(s) == 1 and s == "-":
+        return 0
+    return 1
+
+def is_ident_start(c: str) -> int:
+    if c.isalpha() or c == "_":
+        return 1
+    return 0
+
+def is_ident_char(c: str) -> int:
+    if c.isalnum() or c == "_":
+        return 1
+    return 0
+
+# ---------------------------------------------------------------------
+# Tokenizer
+# ---------------------------------------------------------------------
+
+KEYWORDS: list[str] = ["CREATE", "TABLE", "IF", "NOT", "EXISTS", "PRIMARY",
+    "KEY", "AUTOINCREMENT", "UNIQUE", "REFERENCES", "NULL", "DEFAULT",
+    "CHECK", "FOREIGN", "ON", "DELETE", "SET", "CASCADE", "RESTRICT",
+    "ACTION", "NO", "INSERT", "INTO", "VALUES", "CONFLICT", "DO", "UPDATE",
+    "NOTHING", "EXCLUDED", "SELECT", "FROM", "WHERE", "JOIN", "LEFT",
+    "INNER", "OUTER", "ORDER", "BY", "ASC", "DESC", "AND", "OR", "IS",
+    "IN", "BEGIN", "COMMIT", "ROLLBACK", "TRANSACTION", "PRAGMA", "GROUP",
+    "COUNT", "AS", "LIMIT", "INTEGER", "TEXT", "REAL", "BLOB", "NUMERIC",
+    "VARCHAR", "BOOLEAN"]
+
+# token kinds: "ID" "STR" "NUM" "OP" (no separate "KW" kind - see tokenize())
+class Lexer:
+    kind: list[str]
+    val: list[str]
+    pos: int
+    err: int
+    err_msg: str
+
+    def __init__(self):
+        self.kind = []
+        self.val = []
+        self.pos = 0
+        self.err = 0
+        self.err_msg = ""
+
+def lex_fail(lx: Lexer, msg: str):
+    lx.err = 1
+    lx.err_msg = msg
+
+def tokenize(sql: str) -> Lexer:
+    lx: Lexer = Lexer()
+    n: int = len(sql)
+    i: int = 0
+    while i < n:
+        c: str = sql[i:i + 1]
+        if c == " " or c == "\t" or c == "\n" or c == "\r":
+            i = i + 1
+            continue
+        if c == "'":
+            j: int = i + 1
+            out: str = ""
+            closed: int = 0
+            while j < n:
+                cj: str = sql[j:j + 1]
+                if cj == "'":
+                    if j + 1 < n and sql[j + 1:j + 2] == "'":
+                        out = out + "'"
+                        j = j + 2
+                    else:
+                        j = j + 1
+                        closed = 1
+                        break
+                else:
+                    out = out + cj
+                    j = j + 1
+            if closed == 0:
+                lex_fail(lx, "unterminated string literal")
+            lx.kind.append("STR")
+            lx.val.append(out)
+            i = j
+            continue
+        if is_digit_str(c):
+            j: int = i
+            while j < n and is_digit_str(sql[j:j + 1]):
+                j = j + 1
+            lx.kind.append("NUM")
+            lx.val.append(sql[i:j])
+            i = j
+            continue
+        if is_ident_start(c):
+            j: int = i
+            while j < n and is_ident_char(sql[j:j + 1]):
+                j = j + 1
+            word: str = sql[i:j]
+            # NOTE: words are always tokenized as "ID" with their ORIGINAL
+            # case, never specially as a hard "KW" kind - SQLite's own
+            # keywords are contextual (e.g. `settings.key`, `a.value` are
+            # real column names in the actual router schema this engine
+            # was verified against, and "KEY"/"VALUE" are also grammar
+            # keywords elsewhere). `is_kw()` below matches an ID token's
+            # upper-cased text against a keyword regardless of position,
+            # and `eat_ident()` accepts ANY "ID" token as a name - so a
+            # word is simultaneously usable as a keyword where the grammar
+            # expects one and as a plain identifier where it expects a
+            # name, exactly like a real SQL parser's keyword handling.
+            lx.kind.append("ID")
+            lx.val.append(word)
+            i = j
+            continue
+        if c == "!" and i + 1 < n and sql[i + 1:i + 2] == "=":
+            lx.kind.append("OP")
+            lx.val.append("!=")
+            i = i + 2
+            continue
+        if c == "<" and i + 1 < n and sql[i + 1:i + 2] == ">":
+            lx.kind.append("OP")
+            lx.val.append("!=")
+            i = i + 2
+            continue
+        if c == "<" and i + 1 < n and sql[i + 1:i + 2] == "=":
+            lx.kind.append("OP")
+            lx.val.append("<=")
+            i = i + 2
+            continue
+        if c == ">" and i + 1 < n and sql[i + 1:i + 2] == "=":
+            lx.kind.append("OP")
+            lx.val.append(">=")
+            i = i + 2
+            continue
+        if c in "(),.=<>*;+-/":
+            lx.kind.append("OP")
+            lx.val.append(c)
+            i = i + 1
+            continue
+        lex_fail(lx, "unexpected character '" + c + "'")
+        i = i + 1
+    return lx
+
+def lex_ntok(lx: Lexer) -> int:
+    return len(lx.kind)
+
+def at_end(lx: Lexer) -> int:
+    if lx.pos >= lex_ntok(lx):
+        return 1
+    return 0
+
+def cur_kind(lx: Lexer) -> str:
+    if at_end(lx):
+        return "EOF"
+    return lx.kind[lx.pos]
+
+def cur_val(lx: Lexer) -> str:
+    if at_end(lx):
+        return ""
+    return lx.val[lx.pos]
+
+def is_kw(lx: Lexer, kw: str) -> int:
+    if cur_kind(lx) == "ID" and cur_val(lx).upper() == kw:
+        return 1
+    return 0
+
+def is_op(lx: Lexer, op: str) -> int:
+    if cur_kind(lx) == "OP" and cur_val(lx) == op:
+        return 1
+    return 0
+
+def is_ident(lx: Lexer) -> int:
+    if cur_kind(lx) == "ID":
+        return 1
+    return 0
+
+def advance(lx: Lexer) -> str:
+    v: str = cur_val(lx)
+    lx.pos = lx.pos + 1
+    return v
+
+def eat_kw(lx: Lexer, kw: str) -> int:
+    if is_kw(lx, kw):
+        lx.pos = lx.pos + 1
+        return 1
+    lex_fail(lx, "expected keyword " + kw + " got " + cur_kind(lx) + ":" + cur_val(lx))
+    return 0
+
+def eat_op(lx: Lexer, op: str) -> int:
+    if is_op(lx, op):
+        lx.pos = lx.pos + 1
+        return 1
+    lex_fail(lx, "expected '" + op + "' got " + cur_kind(lx) + ":" + cur_val(lx))
+    return 0
+
+def eat_ident(lx: Lexer) -> str:
+    if is_ident(lx):
+        return advance(lx)
+    lex_fail(lx, "expected identifier got " + cur_kind(lx) + ":" + cur_val(lx))
+    return ""
+
+# an identifier OR a keyword-shaped bare word used as a name (e.g. a column
+# literally named `key`/`value`/`priority` - all of which are NOT in our
+# KEYWORDS list, but real schemas could in principle use a reserved word as
+# a column name; SQLite allows this. Not hit by the real statements this
+# engine was verified against, so plain `eat_ident` is used throughout and
+# this is documented as a real, narrow limitation rather than silently
+# mis-parsing.)
+
+# ---------------------------------------------------------------------
+# Storage model: one global flat "columnar" DB singleton - see the header
+# comment for why this never uses list[ClassInstance].
+# ---------------------------------------------------------------------
+
+class Store:
+    handle_path: list[str]
+    handle_open: list[int]
+
+    table_handle: list[int]
+    table_name: list[str]
+
+    col_table: list[int]
+    col_name: list[str]
+    col_type: list[str]
+    col_pk: list[int]
+    col_notnull: list[int]
+    col_unique: list[int]
+    col_has_default: list[int]
+    col_default: list[str]
+    col_default_null: list[int]
+    col_ref_table: list[str]
+    col_ref_col: list[str]
+
+    row_table: list[int]
+    row_deleted: list[int]
+    row_data: list[str]
+
+    def __init__(self):
+        self.handle_path = []
+        self.handle_open = []
+        self.table_handle = []
+        self.table_name = []
+        self.col_table = []
+        self.col_name = []
+        self.col_type = []
+        self.col_pk = []
+        self.col_notnull = []
+        self.col_unique = []
+        self.col_has_default = []
+        self.col_default = []
+        self.col_default_null = []
+        self.col_ref_table = []
+        self.col_ref_col = []
+        self.row_table = []
+        self.row_deleted = []
+        self.row_data = []
+
+DB: Store = Store()
+LAST_ERROR: list[str] = [""]
+
+def set_last_error(msg: str):
+    LAST_ERROR[0] = msg
+
+def get_last_error() -> str:
+    return LAST_ERROR[0]
+
+def find_table(handle: int, name: str) -> int:
+    up: str = name.upper()
+    i: int = 0
+    while i < len(DB.table_name):
+        if DB.table_handle[i] == handle and DB.table_name[i].upper() == up:
+            return i
+        i = i + 1
+    return -1
+
+def col_id_by_name(table_id: int, name: str) -> int:
+    up: str = name.upper()
+    i: int = 0
+    while i < len(DB.col_table):
+        if DB.col_table[i] == table_id and DB.col_name[i].upper() == up:
+            return i
+        i = i + 1
+    return -1
+
+# 0-based position of a column within its table's declared column order
+# (the same order fields are stored in a row), or -1 if not found.
+def col_ordinal_by_name(table_id: int, name: str) -> int:
+    up: str = name.upper()
+    ordinal: int = 0
+    i: int = 0
+    while i < len(DB.col_table):
+        if DB.col_table[i] == table_id:
+            if DB.col_name[i].upper() == up:
+                return ordinal
+            ordinal = ordinal + 1
+        i = i + 1
+    return -1
+
+def col_count(table_id: int) -> int:
+    n: int = 0
+    i: int = 0
+    while i < len(DB.col_table):
+        if DB.col_table[i] == table_id:
+            n = n + 1
+        i = i + 1
+    return n
+
+# global col-array id of the ordinal-th column of a table, or -1.
+def col_id_at(table_id: int, ordinal: int) -> int:
+    seen: int = 0
+    i: int = 0
+    while i < len(DB.col_table):
+        if DB.col_table[i] == table_id:
+            if seen == ordinal:
+                return i
+            seen = seen + 1
+        i = i + 1
+    return -1
+
+# ---------------------------------------------------------------------
+# Field / row encoding - see header comment. "~" = SQL NULL; otherwise a
+# hex encoding of the value's string form.
+# ---------------------------------------------------------------------
+
+def encode_field(raw: str, is_null: int) -> str:
+    if is_null == 1:
+        return "~"
+    return hex_encode(raw)
+
+def field_is_null(encoded: str) -> int:
+    if encoded == "~":
+        return 1
+    return 0
+
+def decode_field(encoded: str) -> str:
+    if encoded == "~":
+        return ""
+    return hex_decode(encoded)
+
+def split_row(row: str) -> list[str]:
+    return row.split(",")
+
+def build_row(fields: list[str]) -> str:
+    return ",".join(fields)
+
+# ---------------------------------------------------------------------
+# Shared parser helpers: literals and balanced-paren skipping (used to
+# ignore CHECK(...) bodies and VARCHAR(n)-style type args, since checking
+# CHECK constraints is explicitly out of scope).
+# ---------------------------------------------------------------------
+
+def literal_is_null(lx: Lexer) -> int:
+    if is_kw(lx, "NULL"):
+        return 1
+    return 0
+
+def is_literal_start(lx: Lexer) -> int:
+    if cur_kind(lx) == "STR" or cur_kind(lx) == "NUM":
+        return 1
+    if is_kw(lx, "NULL"):
+        return 1
+    if is_op(lx, "-"):
+        return 1
+    return 0
+
+def read_literal(lx: Lexer) -> str:
+    if is_kw(lx, "NULL"):
+        advance(lx)
+        return ""
+    if is_op(lx, "-"):
+        advance(lx)
+        v: str = advance(lx)
+        return "-" + v
+    return advance(lx)
+
+def skip_balanced(lx: Lexer):
+    eat_op(lx, "(")
+    depth: int = 1
+    while depth > 0 and not at_end(lx):
+        if is_op(lx, "("):
+            depth = depth + 1
+            advance(lx)
+        elif is_op(lx, ")"):
+            depth = depth - 1
+            advance(lx)
+        else:
+            advance(lx)
+
+def skip_delete_action(lx: Lexer):
+    if is_kw(lx, "ON"):
+        eat_kw(lx, "ON")
+        eat_kw(lx, "DELETE")
+        if is_kw(lx, "SET"):
+            advance(lx)
+            advance(lx)
+        elif is_kw(lx, "NO"):
+            advance(lx)
+            advance(lx)
+        else:
+            advance(lx)
+
+# ---------------------------------------------------------------------
+# CREATE TABLE
+# ---------------------------------------------------------------------
+
+def parse_type_name(lx: Lexer) -> str:
+    name: str = ""
+    if cur_kind(lx) == "KW" or cur_kind(lx) == "ID":
+        name = advance(lx).upper()
+    else:
+        lex_fail(lx, "expected a type name")
+    if is_op(lx, "("):
+        skip_balanced(lx)
+    return name
+
+# Table-level `PRIMARY KEY(a, b, ...)` / `UNIQUE(a, b, ...)`: only the
+# single-column case is actually enforced (marks that one column
+# pk/unique, same as a column-level constraint). A genuine multi-column
+# case (like the real `UNIQUE (group_id, egress_id)` on
+# egress_group_members) is intentionally left UNENFORCED rather than
+# wrongly enforced as N independent single-column constraints - an
+# earlier version of this file did the latter and it produced a real
+# false-positive "UNIQUE constraint failed" rejecting a legitimate second
+# row that only repeated one of the two columns. Documented limitation,
+# not silently wrong. (Declaring `cols`/`cols2` as fresh lists here is
+# safe because each is declared ONCE, unconditionally, at the top of this
+# function's own straight-line body, before its loop - see the gap #16
+# note above `row_field_value`.)
+def parse_composite_pk(lx: Lexer, table_id: int):
+    eat_op(lx, "(")
+    cols: list[str] = []
+    more: int = 1
+    while more == 1:
+        cols.append(eat_ident(lx))
+        if is_op(lx, ","):
+            advance(lx)
+        else:
+            more = 0
+    eat_op(lx, ")")
+    if len(cols) == 1:
+        cid: int = col_id_by_name(table_id, cols[0])
+        if cid >= 0:
+            DB.col_pk[cid] = 1
+
+def parse_composite_unique(lx: Lexer, table_id: int):
+    eat_op(lx, "(")
+    cols2: list[str] = []
+    more2: int = 1
+    while more2 == 1:
+        cols2.append(eat_ident(lx))
+        if is_op(lx, ","):
+            advance(lx)
+        else:
+            more2 = 0
+    eat_op(lx, ")")
+    if len(cols2) == 1:
+        cid2: int = col_id_by_name(table_id, cols2[0])
+        if cid2 >= 0:
+            DB.col_unique[cid2] = 1
+
+def exec_create_table(lx: Lexer, handle: int):
+    eat_kw(lx, "CREATE")
+    eat_kw(lx, "TABLE")
+    if_not_exists: int = 0
+    if is_kw(lx, "IF"):
+        eat_kw(lx, "IF")
+        eat_kw(lx, "NOT")
+        eat_kw(lx, "EXISTS")
+        if_not_exists = 1
+    table_name: str = eat_ident(lx)
+    existing: int = find_table(handle, table_name)
+    if existing >= 0:
+        if if_not_exists == 1:
+            skip_balanced(lx)
+            return
+        set_last_error("table '" + table_name + "' already exists")
+        skip_balanced(lx)
+        return
+    table_id: int = len(DB.table_name)
+    DB.table_handle.append(handle)
+    DB.table_name.append(table_name)
+    eat_op(lx, "(")
+    done: int = 0
+    while done == 0:
+        if is_kw(lx, "PRIMARY"):
+            eat_kw(lx, "PRIMARY")
+            eat_kw(lx, "KEY")
+            parse_composite_pk(lx, table_id)
+        elif is_kw(lx, "UNIQUE"):
+            eat_kw(lx, "UNIQUE")
+            parse_composite_unique(lx, table_id)
+        elif is_kw(lx, "FOREIGN"):
+            eat_kw(lx, "FOREIGN")
+            eat_kw(lx, "KEY")
+            eat_op(lx, "(")
+            fkcol: str = eat_ident(lx)
+            eat_op(lx, ")")
+            eat_kw(lx, "REFERENCES")
+            reftable: str = eat_ident(lx)
+            eat_op(lx, "(")
+            refcol: str = eat_ident(lx)
+            eat_op(lx, ")")
+            skip_delete_action(lx)
+            fkid: int = col_id_by_name(table_id, fkcol)
+            if fkid >= 0:
+                DB.col_ref_table[fkid] = reftable
+                DB.col_ref_col[fkid] = refcol
+        elif is_kw(lx, "CHECK"):
+            eat_kw(lx, "CHECK")
+            skip_balanced(lx)
+        else:
+            colname: str = eat_ident(lx)
+            coltype: str = parse_type_name(lx)
+            col_id: int = len(DB.col_table)
+            DB.col_table.append(table_id)
+            DB.col_name.append(colname)
+            DB.col_type.append(coltype)
+            DB.col_pk.append(0)
+            DB.col_notnull.append(0)
+            DB.col_unique.append(0)
+            DB.col_has_default.append(0)
+            DB.col_default.append("")
+            DB.col_default_null.append(0)
+            DB.col_ref_table.append("")
+            DB.col_ref_col.append("")
+            constraints_done: int = 0
+            while constraints_done == 0:
+                if is_kw(lx, "PRIMARY"):
+                    eat_kw(lx, "PRIMARY")
+                    eat_kw(lx, "KEY")
+                    DB.col_pk[col_id] = 1
+                    if is_kw(lx, "AUTOINCREMENT"):
+                        advance(lx)
+                elif is_kw(lx, "NOT"):
+                    eat_kw(lx, "NOT")
+                    eat_kw(lx, "NULL")
+                    DB.col_notnull[col_id] = 1
+                elif is_kw(lx, "NULL"):
+                    advance(lx)
+                elif is_kw(lx, "UNIQUE"):
+                    advance(lx)
+                    DB.col_unique[col_id] = 1
+                elif is_kw(lx, "DEFAULT"):
+                    eat_kw(lx, "DEFAULT")
+                    if literal_is_null(lx):
+                        advance(lx)
+                        DB.col_default_null[col_id] = 1
+                        DB.col_has_default[col_id] = 1
+                    else:
+                        defval: str = read_literal(lx)
+                        DB.col_default[col_id] = defval
+                        DB.col_has_default[col_id] = 1
+                elif is_kw(lx, "REFERENCES"):
+                    eat_kw(lx, "REFERENCES")
+                    rtable: str = eat_ident(lx)
+                    eat_op(lx, "(")
+                    rcol: str = eat_ident(lx)
+                    eat_op(lx, ")")
+                    skip_delete_action(lx)
+                    DB.col_ref_table[col_id] = rtable
+                    DB.col_ref_col[col_id] = rcol
+                elif is_kw(lx, "CHECK"):
+                    eat_kw(lx, "CHECK")
+                    skip_balanced(lx)
+                else:
+                    constraints_done = 1
+        if is_op(lx, ","):
+            advance(lx)
+        elif is_op(lx, ")"):
+            advance(lx)
+            done = 1
+        else:
+            lex_fail(lx, "expected ',' or ')' in CREATE TABLE")
+            done = 1
+
+# ---------------------------------------------------------------------
+# Row-scan helpers shared by INSERT/UPDATE/DELETE/SELECT
+# ---------------------------------------------------------------------
+
+# Kept (not replaced by the builtin `list.index`) for two reasons: the match
+# is CASE-INSENSITIVE (SQL column names), and "not found" is an expected
+# outcome here (-1 = column omitted from the INSERT), whereas `list.index`
+# compares exactly and stops the program when the value is missing.
+def find_index_str(lst: list[str], v: str) -> int:
+    up: str = v.upper()
+    i: int = 0
+    while i < len(lst):
+        if lst[i].upper() == up:
+            return i
+        i = i + 1
+    return -1
+
+# NOTE (gap #16-family, E0405): a `list[...]` must never be declared
+# conditionally inside a loop OR inside an if/elif/else branch (even
+# outside a loop) - the ownership checker rejects it either way ("owned on
+# some execution paths but not others"). Fix: factor the list-producing
+# step into its own small function with a straight-line body and call it
+# as a bare statement/expression - a fresh call is a fresh stack frame and
+# is never rejected, even when invoked repeatedly from a caller's loop or
+# branch. `row_field_value`/`row_field_null` below exist for exactly this
+# reason (they wrap `split_row`, which returns a `list[str]`). The local
+# `fields` binding inside them is also still required: indexing the call
+# result directly (`split_row(...)[ordinal]`) is rejected with E0406
+# ("unbound temporary").
+
+def row_field_value(row_id: int, ordinal: int) -> str:
+    fields: list[str] = split_row(DB.row_data[row_id])
+    return decode_field(fields[ordinal])
+
+def row_field_null(row_id: int, ordinal: int) -> int:
+    fields: list[str] = split_row(DB.row_data[row_id])
+    return field_is_null(fields[ordinal])
+
+def next_autoincrement(table_id: int, ordinal: int) -> int:
+    maxv: int = 0
+    i: int = 0
+    while i < len(DB.row_table):
+        if DB.row_table[i] == table_id and DB.row_deleted[i] == 0:
+            if row_field_null(i, ordinal) == 0:
+                v: int = parse_int(row_field_value(i, ordinal))
+                if v > maxv:
+                    maxv = v
+        i = i + 1
+    return maxv + 1
+
+def find_conflict_row(table_id: int, ordinal: int, raw_value: str) -> int:
+    i: int = 0
+    while i < len(DB.row_table):
+        if DB.row_table[i] == table_id and DB.row_deleted[i] == 0:
+            if row_field_null(i, ordinal) == 0:
+                if row_field_value(i, ordinal) == raw_value:
+                    return i
+        i = i + 1
+    return -1
+
+def apply_set_to_row(row_id: int, table_id: int, set_cols: list[str], set_raw: list[str], set_null: list[int]):
+    fields2: list[str] = split_row(DB.row_data[row_id])
+    k: int = 0
+    while k < len(set_cols):
+        upd_ordinal: int = col_ordinal_by_name(table_id, set_cols[k])
+        if upd_ordinal >= 0:
+            fields2[upd_ordinal] = encode_field(set_raw[k], set_null[k])
+        k = k + 1
+    DB.row_data[row_id] = build_row(fields2)
+
+# ---------------------------------------------------------------------
+# INSERT INTO ... VALUES ... [ON CONFLICT(col) DO UPDATE SET .../DO NOTHING]
+# ---------------------------------------------------------------------
+
+def exec_insert(lx: Lexer, handle: int):
+    eat_kw(lx, "INSERT")
+    eat_kw(lx, "INTO")
+    table_name: str = eat_ident(lx)
+    table_id: int = find_table(handle, table_name)
+    if table_id < 0:
+        set_last_error("no such table: " + table_name)
+        return
+    eat_op(lx, "(")
+    given_cols: list[str] = []
+    more: int = 1
+    while more == 1:
+        given_cols.append(eat_ident(lx))
+        if is_op(lx, ","):
+            advance(lx)
+        else:
+            more = 0
+    eat_op(lx, ")")
+    eat_kw(lx, "VALUES")
+    eat_op(lx, "(")
+    given_raw: list[str] = []
+    given_null: list[int] = []
+    more2: int = 1
+    while more2 == 1:
+        isnull: int = literal_is_null(lx)
+        val: str = read_literal(lx)
+        given_raw.append(val)
+        given_null.append(isnull)
+        if is_op(lx, ","):
+            advance(lx)
+        else:
+            more2 = 0
+    eat_op(lx, ")")
+    if is_op(lx, ","):
+        set_last_error("multi-row VALUES is not supported (deferred)")
+        return
+
+    ncols: int = col_count(table_id)
+    candidate_raw: list[str] = []
+    candidate_null: list[int] = []
+    candidate_fields: list[str] = []
+    ordinal: int = 0
+    while ordinal < ncols:
+        col_id: int = col_id_at(table_id, ordinal)
+        colname: str = DB.col_name[col_id]
+        gpos: int = find_index_str(given_cols, colname)
+        raw: str = ""
+        isnull2: int = 1
+        if gpos >= 0:
+            raw = given_raw[gpos]
+            isnull2 = given_null[gpos]
+        elif DB.col_has_default[col_id] == 1:
+            raw = DB.col_default[col_id]
+            isnull2 = DB.col_default_null[col_id]
+        elif DB.col_pk[col_id] == 1 and DB.col_type[col_id] == "INTEGER":
+            raw = str(next_autoincrement(table_id, ordinal))
+            isnull2 = 0
+        else:
+            raw = ""
+            isnull2 = 1
+        candidate_raw.append(raw)
+        candidate_null.append(isnull2)
+        candidate_fields.append(encode_field(raw, isnull2))
+        ordinal = ordinal + 1
+
+    conflict_mode: str = "NONE"
+    conflict_ordinal: int = -1
+    set_cols: list[str] = []
+    set_raw: list[str] = []
+    set_null: list[int] = []
+    if is_kw(lx, "ON"):
+        eat_kw(lx, "ON")
+        eat_kw(lx, "CONFLICT")
+        eat_op(lx, "(")
+        conflict_col: str = eat_ident(lx)
+        conflict_ordinal = col_ordinal_by_name(table_id, conflict_col)
+        eat_op(lx, ")")
+        eat_kw(lx, "DO")
+        if is_kw(lx, "NOTHING"):
+            advance(lx)
+            conflict_mode = "NOTHING"
+        else:
+            eat_kw(lx, "UPDATE")
+            eat_kw(lx, "SET")
+            conflict_mode = "UPDATE"
+            more3: int = 1
+            while more3 == 1:
+                scol: str = eat_ident(lx)
+                eat_op(lx, "=")
+                sraw: str = ""
+                snull: int = 0
+                if is_kw(lx, "EXCLUDED"):
+                    advance(lx)
+                    eat_op(lx, ".")
+                    rhscol: str = eat_ident(lx)
+                    rhs_ordinal: int = col_ordinal_by_name(table_id, rhscol)
+                    if rhs_ordinal >= 0:
+                        sraw = candidate_raw[rhs_ordinal]
+                        snull = candidate_null[rhs_ordinal]
+                    else:
+                        snull = 1
+                else:
+                    snull = literal_is_null(lx)
+                    sraw = read_literal(lx)
+                set_cols.append(scol)
+                set_raw.append(sraw)
+                set_null.append(snull)
+                if is_op(lx, ","):
+                    advance(lx)
+                else:
+                    more3 = 0
+
+    conflict_row: int = -1
+    if conflict_mode != "NONE" and conflict_ordinal >= 0:
+        conflict_row = find_conflict_row(table_id, conflict_ordinal, candidate_raw[conflict_ordinal])
+    if conflict_mode == "NONE":
+        guard_ordinal: int = 0
+        while guard_ordinal < ncols and conflict_row < 0:
+            guard_col: int = col_id_at(table_id, guard_ordinal)
+            if DB.col_pk[guard_col] == 1 or DB.col_unique[guard_col] == 1:
+                if candidate_null[guard_ordinal] == 0:
+                    found_row: int = find_conflict_row(table_id, guard_ordinal, candidate_raw[guard_ordinal])
+                    if found_row >= 0:
+                        conflict_row = found_row
+            guard_ordinal = guard_ordinal + 1
+
+    if conflict_row >= 0:
+        if conflict_mode == "UPDATE":
+            apply_set_to_row(conflict_row, table_id, set_cols, set_raw, set_null)
+        elif conflict_mode == "NOTHING":
+            pass
+        else:
+            set_last_error("UNIQUE constraint failed on " + table_name)
+    else:
+        DB.row_table.append(table_id)
+        DB.row_deleted.append(0)
+        DB.row_data.append(build_row(candidate_fields))
+
+# ---------------------------------------------------------------------
+# WHERE-clause evaluation. Column refs are packed as `table_id * 100000 +
+# ordinal` (a lookup-table-style trick, same spirit as deflate.tg's POW2[]
+# table, used here only because Tigr has no tuple type to return a
+# (table, ordinal) pair - see README) - -1 means "could not resolve".
+# ---------------------------------------------------------------------
+
+COLREF_SCALE: int = 100000
+
+def resolve_colref(alias: str, colname: str, table_a: int, alias_a: str, has_b: int, table_b: int, alias_b: str) -> int:
+    if alias != "":
+        if alias.upper() == alias_a.upper():
+            ord_a: int = col_ordinal_by_name(table_a, colname)
+            if ord_a < 0:
+                return -1
+            return table_a * COLREF_SCALE + ord_a
+        if has_b == 1 and alias.upper() == alias_b.upper():
+            ord_b: int = col_ordinal_by_name(table_b, colname)
+            if ord_b < 0:
+                return -1
+            return table_b * COLREF_SCALE + ord_b
+        return -1
+    ord_a2: int = col_ordinal_by_name(table_a, colname)
+    if ord_a2 >= 0:
+        return table_a * COLREF_SCALE + ord_a2
+    if has_b == 1:
+        ord_b2: int = col_ordinal_by_name(table_b, colname)
+        if ord_b2 >= 0:
+            return table_b * COLREF_SCALE + ord_b2
+    return -1
+
+def resolved_value(packed: int, table_a: int, fields_a: list[str], has_b: int, table_b: int, fields_b: list[str]) -> str:
+    tid: int = packed // COLREF_SCALE
+    ordv: int = packed % COLREF_SCALE
+    if tid == table_a:
+        return decode_field(fields_a[ordv])
+    if has_b == 1 and tid == table_b:
+        return decode_field(fields_b[ordv])
+    return ""
+
+def resolved_null(packed: int, table_a: int, fields_a: list[str], has_b: int, table_b: int, fields_b: list[str]) -> int:
+    tid: int = packed // COLREF_SCALE
+    ordv: int = packed % COLREF_SCALE
+    if tid == table_a:
+        return field_is_null(fields_a[ordv])
+    if has_b == 1 and tid == table_b:
+        return field_is_null(fields_b[ordv])
+    return 1
+
+# side channel for eval_operand's second ("is this NULL?") return value -
+# same pattern as LAST_ERROR: Tigr has no tuple return, so a 1-element
+# list used purely as a mutable box stands in for an out-parameter.
+OPERAND_NULL_FLAG: list[int] = [0]
+
+def eval_operand(lx: Lexer, table_a: int, alias_a: str, fields_a: list[str], has_b: int, table_b: int, alias_b: str, fields_b: list[str]) -> str:
+    if cur_kind(lx) == "STR":
+        OPERAND_NULL_FLAG[0] = 0
+        return advance(lx)
+    if cur_kind(lx) == "NUM":
+        OPERAND_NULL_FLAG[0] = 0
+        return advance(lx)
+    if is_op(lx, "-"):
+        advance(lx)
+        v: str = advance(lx)
+        OPERAND_NULL_FLAG[0] = 0
+        return "-" + v
+    if is_kw(lx, "NULL"):
+        advance(lx)
+        OPERAND_NULL_FLAG[0] = 1
+        return ""
+    first: str = eat_ident(lx)
+    second: str = ""
+    has_second: int = 0
+    if is_op(lx, "."):
+        advance(lx)
+        second = eat_ident(lx)
+        has_second = 1
+    packed: int = -1
+    if has_second == 1:
+        packed = resolve_colref(first, second, table_a, alias_a, has_b, table_b, alias_b)
+    else:
+        packed = resolve_colref("", first, table_a, alias_a, has_b, table_b, alias_b)
+    if packed < 0:
+        OPERAND_NULL_FLAG[0] = 1
+        return ""
+    OPERAND_NULL_FLAG[0] = resolved_null(packed, table_a, fields_a, has_b, table_b, fields_b)
+    return resolved_value(packed, table_a, fields_a, has_b, table_b, fields_b)
+
+def compare_values(a: str, b: str) -> int:
+    if is_digit_str(a) and is_digit_str(b):
+        ai: int = int(a)
+        bi: int = int(b)
+        if ai < bi:
+            return -1
+        if ai > bi:
+            return 1
+        return 0
+    if a < b:
+        return -1
+    if a > b:
+        return 1
+    return 0
+
+def cmp_result(op: str, c: int) -> int:
+    if op == "=":
+        if c == 0:
+            return 1
+        return 0
+    if op == "!=":
+        if c != 0:
+            return 1
+        return 0
+    if op == "<":
+        if c < 0:
+            return 1
+        return 0
+    if op == ">":
+        if c > 0:
+            return 1
+        return 0
+    if op == "<=":
+        if c <= 0:
+            return 1
+        return 0
+    if op == ">=":
+        if c >= 0:
+            return 1
+        return 0
+    return 0
+
+def eval_condition(lx: Lexer, table_a: int, alias_a: str, fields_a: list[str], has_b: int, table_b: int, alias_b: str, fields_b: list[str]) -> int:
+    if is_op(lx, "("):
+        advance(lx)
+        result: int = eval_or(lx, table_a, alias_a, fields_a, has_b, table_b, alias_b, fields_b)
+        eat_op(lx, ")")
+        return result
+    left_val: str = eval_operand(lx, table_a, alias_a, fields_a, has_b, table_b, alias_b, fields_b)
+    left_null: int = OPERAND_NULL_FLAG[0]
+    if is_kw(lx, "IS"):
+        advance(lx)
+        notflag: int = 0
+        if is_kw(lx, "NOT"):
+            advance(lx)
+            notflag = 1
+        eat_kw(lx, "NULL")
+        if notflag == 1:
+            if left_null == 1:
+                return 0
+            return 1
+        if left_null == 1:
+            return 1
+        return 0
+    op: str = ""
+    if is_op(lx, "="):
+        op = "="
+        advance(lx)
+    elif is_op(lx, "!="):
+        op = "!="
+        advance(lx)
+    elif is_op(lx, "<="):
+        op = "<="
+        advance(lx)
+    elif is_op(lx, ">="):
+        op = ">="
+        advance(lx)
+    elif is_op(lx, "<"):
+        op = "<"
+        advance(lx)
+    elif is_op(lx, ">"):
+        op = ">"
+        advance(lx)
+    else:
+        lex_fail(lx, "expected comparison operator, got " + cur_kind(lx) + ":" + cur_val(lx))
+        return 0
+    right_val: str = eval_operand(lx, table_a, alias_a, fields_a, has_b, table_b, alias_b, fields_b)
+    right_null: int = OPERAND_NULL_FLAG[0]
+    if left_null == 1 or right_null == 1:
+        return 0
+    c: int = compare_values(left_val, right_val)
+    return cmp_result(op, c)
+
+def eval_and(lx: Lexer, table_a: int, alias_a: str, fields_a: list[str], has_b: int, table_b: int, alias_b: str, fields_b: list[str]) -> int:
+    left: int = eval_condition(lx, table_a, alias_a, fields_a, has_b, table_b, alias_b, fields_b)
+    while is_kw(lx, "AND"):
+        advance(lx)
+        right: int = eval_condition(lx, table_a, alias_a, fields_a, has_b, table_b, alias_b, fields_b)
+        if left == 1 and right == 1:
+            left = 1
+        else:
+            left = 0
+    return left
+
+def eval_or(lx: Lexer, table_a: int, alias_a: str, fields_a: list[str], has_b: int, table_b: int, alias_b: str, fields_b: list[str]) -> int:
+    left: int = eval_and(lx, table_a, alias_a, fields_a, has_b, table_b, alias_b, fields_b)
+    while is_kw(lx, "OR"):
+        advance(lx)
+        right: int = eval_and(lx, table_a, alias_a, fields_a, has_b, table_b, alias_b, fields_b)
+        if left == 1 or right == 1:
+            left = 1
+        else:
+            left = 0
+    return left
+
+def make_dummy_fields(table_id: int) -> list[str]:
+    out: list[str] = []
+    n: int = col_count(table_id)
+    i: int = 0
+    while i < n:
+        out.append("~")
+        i = i + 1
+    return out
+
+def fields_for_row(row_id: int) -> list[str]:
+    return split_row(DB.row_data[row_id])
+
+# Evaluates the WHERE expression starting at token `where_start` against
+# one candidate row (or a joined pair). `row_b` is ignored when `has_b`
+# is 0. Leaves `lx.pos` wherever the expression's own grammar ends (the
+# same position every time, since token consumption is driven by grammar
+# shape, not by data).
+def eval_where_row(lx: Lexer, where_start: int, table_a: int, alias_a: str, row_a: int, has_b: int, table_b: int, alias_b: str, row_b: int) -> int:
+    fields_b: list[str] = []
+    if has_b == 1:
+        fields_b = fields_for_row(row_b)
+    lx.pos = where_start
+    return eval_or(lx, table_a, alias_a, fields_for_row(row_a), has_b, table_b, alias_b, fields_b)
+
+# Advances `lx` past a WHERE expression without needing any real row data
+# (uses all-NULL dummy fields sized to each table's schema) - used to find
+# where the WHERE clause ends so parsing of ORDER BY/LIMIT can resume,
+# without re-deriving the grammar's skip-shape separately.
+def skip_where_expr(lx: Lexer, where_start: int, table_a: int, alias_a: str, has_b: int, table_b: int, alias_b: str) -> int:
+    lx.pos = where_start
+    eval_or(lx, table_a, alias_a, make_dummy_fields(table_a), has_b, table_b, alias_b, make_dummy_fields(table_b))
+    return lx.pos
+
+def is_reserved(lx: Lexer) -> int:
+    if cur_kind(lx) != "ID":
+        return 0
+    if KEYWORDS.count(cur_val(lx).upper()) > 0:
+        return 1
+    return 0
+
+def join_side_is_null(alias: str, col: str, table_a: int, alias_a: str, row_a: int, table_b: int, alias_b: str, row_b: int) -> int:
+    packed: int = resolve_colref(alias, col, table_a, alias_a, 1, table_b, alias_b)
+    if packed < 0:
+        return 1
+    return resolved_null(packed, table_a, fields_for_row(row_a), 1, table_b, fields_for_row(row_b))
+
+def join_side_value(alias: str, col: str, table_a: int, alias_a: str, row_a: int, table_b: int, alias_b: str, row_b: int) -> str:
+    packed: int = resolve_colref(alias, col, table_a, alias_a, 1, table_b, alias_b)
+    if packed < 0:
+        return ""
+    return resolved_value(packed, table_a, fields_for_row(row_a), 1, table_b, fields_for_row(row_b))
+
+def project_value(alias: str, col: str, table_a: int, alias_a: str, row_a: int, has_b: int, table_b: int, alias_b: str, row_b: int) -> str:
+    fa: list[str] = fields_for_row(row_a)
+    fb: list[str] = []
+    if has_b == 1:
+        fb = fields_for_row(row_b)
+    packed: int = resolve_colref(alias, col, table_a, alias_a, has_b, table_b, alias_b)
+    if packed < 0:
+        return ""
+    if resolved_null(packed, table_a, fa, has_b, table_b, fb) == 1:
+        return ""
+    return resolved_value(packed, table_a, fa, has_b, table_b, fb)
+
+def build_result_row(sel_alias: list[str], sel_col: list[str], table_a: int, alias_a: str, row_a: int, has_b: int, table_b: int, alias_b: str, row_b: int) -> str:
+    row_values: list[str] = []
+    k: int = 0
+    while k < len(sel_alias):
+        v: str = project_value(sel_alias[k], sel_col[k], table_a, alias_a, row_a, has_b, table_b, alias_b, row_b)
+        row_values.append(v)
+        k = k + 1
+    return "|".join(row_values)
+
+def order_key_value(idx: int, match_a: list[int], match_b: list[int], table_a: int, alias_a: str, has_b: int, table_b: int, alias_b: str, colref: str) -> str:
+    alias: str = ""
+    col: str = colref
+    dot: int = colref.find(".")
+    if dot >= 0:
+        alias = colref[0:dot]
+        col = colref[dot + 1:len(colref)]
+    row_a: int = match_a[idx]
+    row_b: int = -1
+    if has_b == 1:
+        row_b = match_b[idx]
+    fa: list[str] = fields_for_row(row_a)
+    fb: list[str] = []
+    if has_b == 1:
+        fb = fields_for_row(row_b)
+    packed: int = resolve_colref(alias, col, table_a, alias_a, has_b, table_b, alias_b)
+    if packed < 0:
+        return ""
+    if resolved_null(packed, table_a, fa, has_b, table_b, fb) == 1:
+        return ""
+    return resolved_value(packed, table_a, fa, has_b, table_b, fb)
+
+def rows_less(i_idx: int, j_idx: int, match_a: list[int], match_b: list[int], table_a: int, alias_a: str, has_b: int, table_b: int, alias_b: str, order_cols: list[str], order_dirs: list[str]) -> int:
+    k: int = 0
+    while k < len(order_cols):
+        vi: str = order_key_value(i_idx, match_a, match_b, table_a, alias_a, has_b, table_b, alias_b, order_cols[k])
+        vj: str = order_key_value(j_idx, match_a, match_b, table_a, alias_a, has_b, table_b, alias_b, order_cols[k])
+        c: int = compare_values(vi, vj)
+        if order_dirs[k] == "DESC":
+            c = 0 - c
+        if c < 0:
+            return 1
+        if c > 0:
+            return 0
+        k = k + 1
+    return 0
+
+# simple insertion sort - fine for a small embedded config store; NOT a
+# scalable sort (documented limitation, see README).
+def sort_matches(match_a: list[int], match_b: list[int], table_a: int, alias_a: str, has_b: int, table_b: int, alias_b: str, order_cols: list[str], order_dirs: list[str]):
+    n: int = len(match_a)
+    i: int = 1
+    while i < n:
+        j: int = i
+        while j > 0 and rows_less(j, j - 1, match_a, match_b, table_a, alias_a, has_b, table_b, alias_b, order_cols, order_dirs) == 1:
+            tmp_a: int = match_a[j]
+            match_a[j] = match_a[j - 1]
+            match_a[j - 1] = tmp_a
+            tmp_b: int = match_b[j]
+            match_b[j] = match_b[j - 1]
+            match_b[j - 1] = tmp_b
+            j = j - 1
+        i = i + 1
+
+# ---------------------------------------------------------------------
+# SELECT cols|* FROM t [JOIN t2 ON eq-cond] [WHERE ...] [ORDER BY ...] [LIMIT n]
+# plus a special-cased SELECT COUNT(*) FROM t [WHERE ...].
+# ---------------------------------------------------------------------
+
+def exec_select_count(lx: Lexer, handle: int) -> list[str]:
+    results: list[str] = []
+    eat_kw(lx, "COUNT")
+    eat_op(lx, "(")
+    eat_op(lx, "*")
+    eat_op(lx, ")")
+    eat_kw(lx, "FROM")
+    table_name: str = eat_ident(lx)
+    table_id: int = find_table(handle, table_name)
+    if table_id < 0:
+        set_last_error("no such table: " + table_name)
+        return results
+    where_present: int = 0
+    where_start: int = 0
+    if is_kw(lx, "WHERE"):
+        advance(lx)
+        where_start = lx.pos
+        where_present = 1
+    cnt: int = 0
+    i: int = 0
+    while i < len(DB.row_table):
+        if DB.row_table[i] == table_id and DB.row_deleted[i] == 0:
+            keep: int = 1
+            if where_present == 1:
+                keep = eval_where_row(lx, where_start, table_id, "", i, 0, -1, "", -1)
+            if keep == 1:
+                cnt = cnt + 1
+        i = i + 1
+    results.append(str(cnt))
+    return results
+
+def exec_select(lx: Lexer, handle: int) -> list[str]:
+    results: list[str] = []
+    eat_kw(lx, "SELECT")
+    if is_kw(lx, "COUNT"):
+        return exec_select_count(lx, handle)
+
+    star: int = 0
+    sel_alias: list[str] = []
+    sel_col: list[str] = []
+    if is_op(lx, "*"):
+        advance(lx)
+        star = 1
+    else:
+        more0: int = 1
+        while more0 == 1:
+            a1: str = eat_ident(lx)
+            a2: str = ""
+            if is_op(lx, "."):
+                advance(lx)
+                a2 = eat_ident(lx)
+            if a2 == "":
+                sel_alias.append("")
+                sel_col.append(a1)
+            else:
+                sel_alias.append(a1)
+                sel_col.append(a2)
+            if is_op(lx, ","):
+                advance(lx)
+            else:
+                more0 = 0
+
+    eat_kw(lx, "FROM")
+    table_a_name: str = eat_ident(lx)
+    table_a: int = find_table(handle, table_a_name)
+    alias_a: str = table_a_name
+    if is_kw(lx, "AS"):
+        advance(lx)
+        alias_a = eat_ident(lx)
+    elif is_ident(lx) and is_reserved(lx) == 0:
+        alias_a = eat_ident(lx)
+
+    if table_a < 0:
+        set_last_error("no such table: " + table_a_name)
+        return results
+
+    table_b: int = -1
+    alias_b: str = ""
+    has_b: int = 0
+    join_left_alias: str = ""
+    join_left_col: str = ""
+    join_right_alias: str = ""
+    join_right_col: str = ""
+    if is_kw(lx, "JOIN") or is_kw(lx, "INNER") or is_kw(lx, "LEFT"):
+        if is_kw(lx, "INNER"):
+            advance(lx)
+        elif is_kw(lx, "LEFT"):
+            advance(lx)
+            if is_kw(lx, "OUTER"):
+                advance(lx)
+        eat_kw(lx, "JOIN")
+        if is_op(lx, "("):
+            set_last_error("a subquery in JOIN/FROM is not supported (deferred)")
+            return results
+        table_b_name: str = eat_ident(lx)
+        table_b = find_table(handle, table_b_name)
+        alias_b = table_b_name
+        if is_kw(lx, "AS"):
+            advance(lx)
+            alias_b = eat_ident(lx)
+        elif is_ident(lx) and is_reserved(lx) == 0:
+            alias_b = eat_ident(lx)
+        eat_kw(lx, "ON")
+        jl1: str = eat_ident(lx)
+        if is_op(lx, "."):
+            advance(lx)
+            join_left_col = eat_ident(lx)
+            join_left_alias = jl1
+        else:
+            join_left_col = jl1
+        eat_op(lx, "=")
+        jr1: str = eat_ident(lx)
+        if is_op(lx, "."):
+            advance(lx)
+            join_right_col = eat_ident(lx)
+            join_right_alias = jr1
+        else:
+            join_right_col = jr1
+        has_b = 1
+        if table_b < 0:
+            set_last_error("no such table: " + table_b_name)
+            return results
+        if is_kw(lx, "JOIN") or is_kw(lx, "INNER") or is_kw(lx, "LEFT"):
+            set_last_error("more than one JOIN in a single SELECT is not supported (deferred)")
+            return results
+
+    where_present: int = 0
+    where_start: int = 0
+    if is_kw(lx, "WHERE"):
+        advance(lx)
+        where_start = lx.pos
+        where_present = 1
+        lx.pos = skip_where_expr(lx, where_start, table_a, alias_a, has_b, table_b, alias_b)
+
+    order_cols: list[str] = []
+    order_dirs: list[str] = []
+    if is_kw(lx, "ORDER"):
+        advance(lx)
+        eat_kw(lx, "BY")
+        more1: int = 1
+        while more1 == 1:
+            oc1: str = eat_ident(lx)
+            oc2: str = ""
+            if is_op(lx, "."):
+                advance(lx)
+                oc2 = eat_ident(lx)
+            dir: str = "ASC"
+            if is_kw(lx, "ASC"):
+                advance(lx)
+            elif is_kw(lx, "DESC"):
+                advance(lx)
+                dir = "DESC"
+            if oc2 == "":
+                order_cols.append(oc1)
+            else:
+                order_cols.append(oc1 + "." + oc2)
+            order_dirs.append(dir)
+            if is_op(lx, ","):
+                advance(lx)
+            else:
+                more1 = 0
+
+    limit_n: int = -1
+    if is_kw(lx, "LIMIT"):
+        advance(lx)
+        limit_tok: str = advance(lx)
+        limit_n = parse_int(limit_tok)
+
+    if at_end(lx) == 0:
+        set_last_error("unexpected trailing SQL after FROM/JOIN/WHERE/ORDER BY/LIMIT - likely GROUP BY, a subquery, or HAVING, none of which are supported (deferred)")
+        empty_results: list[str] = []
+        return empty_results
+
+    if star == 1:
+        na: int = col_count(table_a)
+        ia3: int = 0
+        while ia3 < na:
+            cida: int = col_id_at(table_a, ia3)
+            sel_alias.append("")
+            sel_col.append(DB.col_name[cida])
+            ia3 = ia3 + 1
+        if has_b == 1:
+            nb: int = col_count(table_b)
+            ib3: int = 0
+            while ib3 < nb:
+                cidb: int = col_id_at(table_b, ib3)
+                sel_alias.append("")
+                sel_col.append(DB.col_name[cidb])
+                ib3 = ib3 + 1
+
+    match_a: list[int] = []
+    match_b: list[int] = []
+    if has_b == 1:
+        ia: int = 0
+        while ia < len(DB.row_table):
+            if DB.row_table[ia] == table_a and DB.row_deleted[ia] == 0:
+                ib: int = 0
+                while ib < len(DB.row_table):
+                    if DB.row_table[ib] == table_b and DB.row_deleted[ib] == 0:
+                        lnull: int = join_side_is_null(join_left_alias, join_left_col, table_a, alias_a, ia, table_b, alias_b, ib)
+                        rnull: int = join_side_is_null(join_right_alias, join_right_col, table_a, alias_a, ia, table_b, alias_b, ib)
+                        if lnull == 0 and rnull == 0:
+                            lval: str = join_side_value(join_left_alias, join_left_col, table_a, alias_a, ia, table_b, alias_b, ib)
+                            rval: str = join_side_value(join_right_alias, join_right_col, table_a, alias_a, ia, table_b, alias_b, ib)
+                            if lval == rval:
+                                match_a.append(ia)
+                                match_b.append(ib)
+                    ib = ib + 1
+            ia = ia + 1
+    else:
+        if where_present == 1:
+            ia2: int = 0
+            while ia2 < len(DB.row_table):
+                if DB.row_table[ia2] == table_a and DB.row_deleted[ia2] == 0:
+                    keep1: int = eval_where_row(lx, where_start, table_a, alias_a, ia2, 0, -1, "", -1)
+                    if keep1 == 1:
+                        match_a.append(ia2)
+                        match_b.append(-1)
+                ia2 = ia2 + 1
+        else:
+            ia4: int = 0
+            while ia4 < len(DB.row_table):
+                if DB.row_table[ia4] == table_a and DB.row_deleted[ia4] == 0:
+                    match_a.append(ia4)
+                    match_b.append(-1)
+                ia4 = ia4 + 1
+
+    if has_b == 1 and where_present == 1:
+        filtered_a: list[int] = []
+        filtered_b: list[int] = []
+        fi: int = 0
+        while fi < len(match_a):
+            keep2: int = eval_where_row(lx, where_start, table_a, alias_a, match_a[fi], has_b, table_b, alias_b, match_b[fi])
+            if keep2 == 1:
+                filtered_a.append(match_a[fi])
+                filtered_b.append(match_b[fi])
+            fi = fi + 1
+        match_a = filtered_a
+        match_b = filtered_b
+
+    sort_matches(match_a, match_b, table_a, alias_a, has_b, table_b, alias_b, order_cols, order_dirs)
+
+    total_matches: int = len(match_a)
+    take: int = total_matches
+    if limit_n >= 0 and limit_n < take:
+        take = limit_n
+    idx: int = 0
+    while idx < take:
+        row_b_id: int = -1
+        if has_b == 1:
+            row_b_id = match_b[idx]
+        rowstr: str = build_result_row(sel_alias, sel_col, table_a, alias_a, match_a[idx], has_b, table_b, alias_b, row_b_id)
+        results.append(rowstr)
+        idx = idx + 1
+    return results
+
+# ---------------------------------------------------------------------
+# UPDATE t SET col=expr, ... [WHERE ...]
+#
+# expr is a literal, or (beyond the literal task scope - added because a
+# REAL statement needs it, see README) one-level `col (+-*/) literal` /
+# `literal (+-*/) literal` arithmetic - e.g. the real
+# "UPDATE brand_settings SET reap_offline_secs = reap_offline_minutes * 60
+#  WHERE reap_offline_minutes > 0" statement. No deeper expression nesting.
+# ---------------------------------------------------------------------
+
+def resolve_set_rhs_raw(row_id: int, table_id: int, is_expr: int, base_raw: str, expr_col: str, expr_op: str, expr_rhs: str) -> str:
+    if is_expr == 0:
+        return base_raw
+    left_num: int = 0
+    if expr_col != "":
+        ordinal: int = col_ordinal_by_name(table_id, expr_col)
+        left_num = parse_int(row_field_value(row_id, ordinal))
+    else:
+        left_num = parse_int(base_raw)
+    right_num: int = parse_int(expr_rhs)
+    result_num: int = 0
+    if expr_op == "+":
+        result_num = left_num + right_num
+    elif expr_op == "-":
+        result_num = left_num - right_num
+    elif expr_op == "*":
+        result_num = left_num * right_num
+    elif expr_op == "/":
+        result_num = left_num // right_num
+    return str(result_num)
+
+def apply_update_to_row(row_id: int, table_id: int, set_cols: list[str], set_raw: list[str], set_null: list[int], set_is_expr: list[int], set_expr_col: list[str], set_expr_op: list[str], set_expr_rhs: list[str]):
+    fields2: list[str] = split_row(DB.row_data[row_id])
+    k: int = 0
+    while k < len(set_cols):
+        ordinal2: int = col_ordinal_by_name(table_id, set_cols[k])
+        if ordinal2 >= 0:
+            if set_null[k] == 1:
+                fields2[ordinal2] = "~"
+            else:
+                actual_raw: str = resolve_set_rhs_raw(row_id, table_id, set_is_expr[k], set_raw[k], set_expr_col[k], set_expr_op[k], set_expr_rhs[k])
+                fields2[ordinal2] = encode_field(actual_raw, 0)
+        k = k + 1
+    DB.row_data[row_id] = build_row(fields2)
+
+def exec_update(lx: Lexer, handle: int):
+    eat_kw(lx, "UPDATE")
+    table_name: str = eat_ident(lx)
+    table_id: int = find_table(handle, table_name)
+    if table_id < 0:
+        set_last_error("no such table: " + table_name)
+        return
+    eat_kw(lx, "SET")
+    set_cols: list[str] = []
+    set_raw: list[str] = []
+    set_null: list[int] = []
+    set_is_expr: list[int] = []
+    set_expr_col: list[str] = []
+    set_expr_op: list[str] = []
+    set_expr_rhs: list[str] = []
+    more: int = 1
+    while more == 1:
+        scol: str = eat_ident(lx)
+        eat_op(lx, "=")
+        is_expr: int = 0
+        expr_col: str = ""
+        expr_op: str = ""
+        expr_rhs: str = ""
+        isnull: int = 0
+        raw: str = ""
+        if is_literal_start(lx):
+            isnull = literal_is_null(lx)
+            raw = read_literal(lx)
+            if is_op(lx, "+") or is_op(lx, "-") or is_op(lx, "*") or is_op(lx, "/"):
+                expr_op = advance(lx)
+                is_expr = 1
+                expr_rhs = read_literal(lx)
+        else:
+            left_name: str = eat_ident(lx)
+            if is_op(lx, "+") or is_op(lx, "-") or is_op(lx, "*") or is_op(lx, "/"):
+                expr_op = advance(lx)
+                is_expr = 1
+                expr_col = left_name
+                expr_rhs = read_literal(lx)
+            else:
+                set_last_error("unsupported SET expression (bare column RHS) on " + table_name)
+                return
+        set_cols.append(scol)
+        set_raw.append(raw)
+        set_null.append(isnull)
+        set_is_expr.append(is_expr)
+        set_expr_col.append(expr_col)
+        set_expr_op.append(expr_op)
+        set_expr_rhs.append(expr_rhs)
+        if is_op(lx, ","):
+            advance(lx)
+        else:
+            more = 0
+
+    where_present: int = 0
+    where_start: int = 0
+    if is_kw(lx, "WHERE"):
+        advance(lx)
+        where_start = lx.pos
+        where_present = 1
+
+    i: int = 0
+    while i < len(DB.row_table):
+        if DB.row_table[i] == table_id and DB.row_deleted[i] == 0:
+            keep: int = 1
+            if where_present == 1:
+                keep = eval_where_row(lx, where_start, table_id, "", i, 0, -1, "", -1)
+            if keep == 1:
+                apply_update_to_row(i, table_id, set_cols, set_raw, set_null, set_is_expr, set_expr_col, set_expr_op, set_expr_rhs)
+        i = i + 1
+
+# ---------------------------------------------------------------------
+# DELETE FROM t [WHERE ...] - tombstone only, see README.
+# ---------------------------------------------------------------------
+
+def exec_delete(lx: Lexer, handle: int):
+    eat_kw(lx, "DELETE")
+    eat_kw(lx, "FROM")
+    table_name: str = eat_ident(lx)
+    table_id: int = find_table(handle, table_name)
+    if table_id < 0:
+        set_last_error("no such table: " + table_name)
+        return
+    where_present: int = 0
+    where_start: int = 0
+    if is_kw(lx, "WHERE"):
+        advance(lx)
+        where_start = lx.pos
+        where_present = 1
+    i: int = 0
+    while i < len(DB.row_table):
+        if DB.row_table[i] == table_id and DB.row_deleted[i] == 0:
+            keep: int = 1
+            if where_present == 1:
+                keep = eval_where_row(lx, where_start, table_id, "", i, 0, -1, "", -1)
+            if keep == 1:
+                DB.row_deleted[i] = 1
+        i = i + 1
+
+# ---------------------------------------------------------------------
+# BEGIN/COMMIT/ROLLBACK/PRAGMA <anything> - accepted, no-op. REAL LIMITATION:
+# no atomicity/rollback (every statement takes effect immediately, there is
+# no transaction log) - see README.
+# ---------------------------------------------------------------------
+
+def exec_transaction_noop(lx: Lexer):
+    while at_end(lx) == 0:
+        advance(lx)
+
+def exec_pragma_query(lx: Lexer) -> list[str]:
+    results: list[str] = []
+    results.append("0")
+    while at_end(lx) == 0:
+        advance(lx)
+    return results
+
+# ---------------------------------------------------------------------
+# Top-level dispatcher + public API, matching tigr_sema's EXISTING
+# `database.connect`/`.execute`/`.query`/`.close` call shape exactly (see
+# tigr_sema/src/call.rs::call_database) so a caller only needs to swap
+# which module it calls into, not how it calls it. Once multi-file import
+# lands, this file is meant to be `import`ed and called as
+# `minidb.connect(...)` etc; until then these are plain top-level names.
+# ---------------------------------------------------------------------
+
+def run_statement(lx: Lexer, handle: int) -> list[str]:
+    results: list[str] = []
+    if is_kw(lx, "CREATE"):
+        exec_create_table(lx, handle)
+        return results
+    if is_kw(lx, "INSERT"):
+        exec_insert(lx, handle)
+        return results
+    if is_kw(lx, "SELECT"):
+        return exec_select(lx, handle)
+    if is_kw(lx, "UPDATE"):
+        exec_update(lx, handle)
+        return results
+    if is_kw(lx, "DELETE"):
+        exec_delete(lx, handle)
+        return results
+    if is_kw(lx, "PRAGMA"):
+        return exec_pragma_query(lx)
+    if is_kw(lx, "BEGIN") or is_kw(lx, "COMMIT") or is_kw(lx, "ROLLBACK"):
+        exec_transaction_noop(lx)
+        return results
+    lex_fail(lx, "unsupported statement starting with " + cur_kind(lx) + ":" + cur_val(lx))
+    return results
+
+def connect(path: str) -> int:
+    i: int = 0
+    while i < len(DB.handle_path):
+        if DB.handle_path[i] == path and DB.handle_open[i] == 1:
+            return i
+        i = i + 1
+    DB.handle_path.append(path)
+    DB.handle_open.append(1)
+    return len(DB.handle_path) - 1
+
+def execute(handle: int, sql: str):
+    lx: Lexer = tokenize(sql)
+    if lx.err == 1:
+        set_last_error(lx.err_msg)
+        return
+    # The result must stay bound: a bare `run_statement(lx, handle)` statement
+    # that discards the returned list is still rejected (E0406).
+    discard: list[str] = run_statement(lx, handle)
+    if lx.err == 1:
+        set_last_error(lx.err_msg)
+
+def query(handle: int, sql: str) -> list[str]:
+    empty: list[str] = []
+    lx: Lexer = tokenize(sql)
+    if lx.err == 1:
+        set_last_error(lx.err_msg)
+        return empty
+    results: list[str] = run_statement(lx, handle)
+    if lx.err == 1:
+        set_last_error(lx.err_msg)
+    return results
+
+def close(handle: int):
+    if handle >= 0 and handle < len(DB.handle_open):
+        DB.handle_open[handle] = 0
