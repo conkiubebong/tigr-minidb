@@ -2,6 +2,17 @@
 
 In-memory relational storage with a small SQL subset for local Tigr applications.
 
+## Capabilities
+
+Install with `daomai install tigr-minidb`. Imports: `minidb`. Dependencies: `tigr-bytesutil` (`hexcodec`, `strbytes`). Verified targets: Windows x64 and Linux x64. See the [install commands and example](#import-and-use).
+
+| Task | Public API | Source owner |
+| --- | --- | --- |
+| Create tables and read, insert, update or delete in-memory rows | `connect`, `execute`, `query`, `close`, `get_last_error` | `minidb.tg` |
+| Encode and decode stored row fields with a null marker | `encode_field`, `decode_field`, `field_is_null`, `build_row`, `split_row` | `minidb.tg` |
+
+SQL is an in-memory subset with no persistence or parameter binding. Transactions are no-ops. Text projections cannot distinguish NULL from empty text or escape the column delimiter.
+
 ## Install
 
 ```sh
@@ -12,6 +23,8 @@ daomai install tigr-minidb
 ## Import and use
 
 The package import is `minidb`. A source checkout requires the `hexcodec` and `strbytes` imports from `tigr-bytesutil`.
+
+Save as `app.tg` and run `daomai run app.tg`.
 
 ```tigr
 from minidb import connect, execute, query, close, set_last_error, get_last_error
